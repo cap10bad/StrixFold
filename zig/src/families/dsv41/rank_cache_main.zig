@@ -53,8 +53,8 @@ pub fn main(init: std.process.Init) !u8 {
     const cfg = try dsv41.Config.read(a, io, args[1]);
     var sh = try dsv41.checkpoint.Shards.open(gpa, io, args[1]);
     defer sh.close(io);
-    // the blocks whose wo_b / shared w2 (a fine-tune) or indexer wk / Engram wkv (the 1214 pack) this checkpoint stores
-    // dense: their entries are one bf16 slice each
+    // the blocks whose projections (wo_b, shared w2, compressor wkv/wgate, indexer wk, Engram wkv) this checkpoint
+    // stores dense: their entries are one bf16 slice each
     const dn = try dsv41.checkpoint.denseOf(&sh, cfg, dspark);
     const want = try dsv41.plan.wants(a, cfg, split, dspark, dn);
 
@@ -148,7 +148,7 @@ pub fn main(init: std.process.Init) !u8 {
     const hex = std.fmt.bytesToHex(digest, .lower);
     const name = try std.fmt.allocPrint(a, "rank{d}of{d}-{s}.bin", .{ rank, world, hex[0..20] });
     try dir.rename(partial, dir, name, io);
-    try out.interface.print("{{\"file\": \"{s}\", \"entries\": {d}, \"data_bytes\": {d}, \"index_bytes\": {d}, \"rank\": {d}, \"world\": {d}, \"parity\": {}, \"dspark\": {}, \"dense_wo_b\": {d}, \"dense_shared_w2\": {d}, \"dense_idx_wk\": {d}, \"dense_engram_wkv\": {d}}}\n", .{ name, want.len, at, body.len, rank, world, parity, dspark, @popCount(dn.wo_b), @popCount(dn.shared_w2), @popCount(dn.idx_wk), @popCount(dn.engram_wkv) });
+    try out.interface.print("{{\"file\": \"{s}\", \"entries\": {d}, \"data_bytes\": {d}, \"index_bytes\": {d}, \"rank\": {d}, \"world\": {d}, \"parity\": {}, \"dspark\": {}, \"dense_wo_b\": {d}, \"dense_shared_w2\": {d}, \"dense_comp_wkv\": {d}, \"dense_comp_wgate\": {d}, \"dense_idx_wk\": {d}, \"dense_engram_wkv\": {d}}}\n", .{ name, want.len, at, body.len, rank, world, parity, dspark, @popCount(dn.wo_b), @popCount(dn.shared_w2), @popCount(dn.comp_wkv), @popCount(dn.comp_wgate), @popCount(dn.idx_wk), @popCount(dn.engram_wkv) });
     try out.interface.flush();
     return 0;
 }

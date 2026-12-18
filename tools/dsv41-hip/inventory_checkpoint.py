@@ -258,14 +258,23 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
         plain(prefix + ".attn.attn_sink", "F32")
         for g in range(rank * groups // world, (rank + 1) * groups // world):
             exl3(f"{prefix}.attn.wo_a.slice.{g}", k=heads // groups * hd, n=olora)
-        exl3(prefix + ".attn.wo_b", rows=span(groups // world * olora), n=d)
+        if is_dense(prefix + ".attn.wo_b"):
+            dense(prefix + ".attn.wo_b", rows=span(groups // world * olora), n=d)
+        else:
+            exl3(prefix + ".attn.wo_b", rows=span(groups // world * olora), n=d)
         if layer in kv:
-            exl3(prefix + ".attn.compressor.wkv", k=d)
+            if is_dense(prefix + ".attn.compressor.wkv"):
+                dense(prefix + ".attn.compressor.wkv", n=hd, k=d)
+            else:
+                exl3(prefix + ".attn.compressor.wkv", k=d)
             plain(prefix + ".attn.compressor.norm.weight")
             if layer >= len(ratios):
                 raise InputError("missing compression ratio")
             if ratios[layer] > 1:
-                exl3(prefix + ".attn.compressor.wgate", k=d)
+                if is_dense(prefix + ".attn.compressor.wgate"):
+                    dense(prefix + ".attn.compressor.wgate", n=hd, k=d)
+                else:
+                    exl3(prefix + ".attn.compressor.wgate", k=d)
         if layer in ix:
             exl3(prefix + ".attn.indexer.wq_b", k=qlora)
             plain(prefix + ".attn.indexer.weights_proj.weight", "F32")
@@ -281,7 +290,10 @@ def rank_plan(raw: dict, tensors: dict, rank: int, world: int = 2, dspark=True) 
             ep = f"{prefix}.ffn.experts.{e}" if e < expert_count else prefix + ".ffn.shared_experts"
             exl3(ep + ".w1", cols=span(width // world), k=d)
             exl3(ep + ".w3", cols=span(width // world), k=d)
-            exl3(ep + ".w2", rows=span(width // world), n=d)
+            if e == expert_count and is_dense(ep + ".w2"):
+                dense(ep + ".w2", rows=span(width // world), n=d)
+            else:
+                exl3(ep + ".w2", rows=span(width // world), n=d)
         if layer in eng:
             rows = (need("engram_max_ngram_size") - 1) * need("engram_n_heads")
             if rows % world:

@@ -254,8 +254,12 @@ pub const Drafter = struct {
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
     pub fn init(e: *const Engine, a: *prompt.Arena, sp: plan.Split) !Drafter {
-        const c = e.c;
         const ds = e.w.dspark orelse return error.NoDrafter;
+        for (ds.blocks) |lay| if (lay.hasDense()) {
+            if (!@import("builtin").is_test) std.log.err("dspark layer {d} has a dense projection; dense projections in the DSpark draft layer are not yet ported in draft.zig", .{lay.idx});
+            return error.NotPortedYet;
+        };
+        const c = e.c;
         if (ds.blocks.len > max_stages or c.dspark_block > max_block or c.dspark_block == 0) return error.DrafterTooLarge;
         const d = c.hidden;
         const hc = c.hc;
@@ -741,6 +745,51 @@ test "chooseK on the GB10 profile is the served _choose_k it replaced" {
         const rows: usize = if (t % 3 == 0) 48 else 16;
         const kmax = @min(depth(live, 5, rows), 5);
         try std.testing.expectEqual(served.k(&conf, kmax, live, 5, rows), try chooseK(&conf, kmax, live, 5, rows, scheduler_costs.spark));
+    }
+}
+
+test "Drafter.init refuses dense projections in DSpark blocks" {
+    const empty: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 0, .n = 0, .k2 = 0 };
+    const dense: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 2, .n = 2, .k2 = 0, .dense = 0x1000 };
+    const base: weights.Layer = .{
+        .idx = 43,
+        .ratio = 0,
+        .wq_a = empty,
+        .wq_b = empty,
+        .wkv = empty,
+        .wo_a = .{ empty, empty, empty, empty },
+        .wo_b = empty,
+        .experts = undefined,
+    };
+    const Case = struct { name: []const u8, lay: weights.Layer };
+    const cases = [_]Case{
+        .{ .name = "wo_b", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = dense, .experts = undefined } },
+        .{ .name = "shared.w2", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined, .shared = .{ .w1 = empty, .w3 = empty, .w2 = dense } } },
+        .{ .name = "comp_wkv", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined, .comp_wkv = dense } },
+        .{ .name = "comp_wgate", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined, .comp_wgate = dense } },
+        .{ .name = "idx_wk", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined, .idx_wk = dense } },
+        .{ .name = "engram_wkv", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined, .engram_wkv = dense } },
+        .{ .name = "wq_a", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = dense, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined } },
+        .{ .name = "wq_b", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = dense, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined } },
+        .{ .name = "wkv", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = dense, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined } },
+        .{ .name = "wo_a", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = .{ dense, empty, empty, empty }, .wo_b = empty, .experts = undefined } },
+        .{ .name = "idx_wq_b", .lay = .{ .idx = base.idx, .ratio = base.ratio, .wq_a = empty, .wq_b = empty, .wkv = empty, .wo_a = base.wo_a, .wo_b = empty, .experts = undefined, .idx_wq_b = dense } },
+    };
+    var arena: prompt.Arena = undefined;
+    for (cases) |case| {
+        var layer = [_]weights.Layer{case.lay};
+        const ds: weights.DSpark = .{ .blocks = layer[0..], .main_proj = empty, .main_norm = 0, .norm = 0, .markov_embed = 0, .markov_head = 0, .conf = 0 };
+        var w: weights.Weights = undefined;
+        w.dspark = ds;
+        var e: Engine = undefined;
+        e.w = &w;
+        const got = Drafter.init(&e, &arena, .{ .rank = 0, .world = 2 });
+        if (got) |_| {
+            std.debug.print("expected dense {s} to be refused\n", .{case.name});
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.NotPortedYet, err);
+        }
     }
 }
 

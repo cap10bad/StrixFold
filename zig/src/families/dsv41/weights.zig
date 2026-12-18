@@ -18,8 +18,8 @@ const span_piece = 64 << 20;
 /// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
 /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
 /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
-/// dense: a projection the checkpoint stores as a bf16 weight [N, K] (a fine-tuned pack's wo_b and shared
-/// w2; checkpoint.zig part "dense"): its rows on the device, words / suh / svh / k2 zero; dense.zig runs it.
+/// dense: a projection the checkpoint stores as a bf16 weight [N, K] (wo_b, shared w2, compressor wkv/wgate,
+/// indexer wk, Engram wkv; checkpoint.zig part "dense"): its rows on the device, words/suh/svh/k2 zero; dense.zig runs it.
 pub const Linear = struct { words: u64, suh: u64, svh: u64, k: u32, n: u32, k2: u32, plan_n: u32 = 0, dense: u64 = 0 };
 
 /// A block's shared expert run alone (its w2 dense, or EXL3 with an edit of its output: not in the grouped experts'
@@ -93,6 +93,20 @@ pub const Layer = struct {
     shared: ?SharedFfn = null, // the shared expert alone (w2 dense or edited): experts.count is the routed experts'
     engram_wkv: ?Linear = null, // this rank's hash columns' input rows
     engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
+
+    /// Whether any projection of this layer loaded as a dense weight rather than EXL3.
+    pub fn hasDense(lay: Layer) bool {
+        if (lay.wo_b.dense != 0) return true;
+        if (lay.shared) |sh| {
+            if (sh.w2.dense != 0) return true;
+        }
+        for ([_]?Linear{ lay.comp_wkv, lay.comp_wgate, lay.idx_wq_b, lay.idx_wk, lay.engram_wkv }) |opt| {
+            if (opt) |l| if (l.dense != 0) return true;
+        }
+        if (lay.wq_a.dense != 0 or lay.wq_b.dense != 0 or lay.wkv.dense != 0) return true;
+        for (lay.wo_a[0..lay.groups]) |wo| if (wo.dense != 0) return true;
+        return false;
+    }
 };
 
 pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64, norm: u64, markov_embed: u64, markov_head: u64, conf: u64 };
@@ -518,9 +532,14 @@ const Loader = struct {
             lay.wo_b.plan_n = @intCast(c.hidden);
         }
         if (c.kv_sources.has(i)) {
-            lay.comp_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p}), null, null);
+            const cw = try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv", .{p});
+            var cb: [256]u8 = undefined;
+            lay.comp_wkv = if (L.has(try plan.partKey(&cb, cw, null, null, "dense"))) try L.dense(cw, null, null) else try L.linear(cw, null, null);
             lay.comp_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.norm.weight", .{p}), null);
-            if (c.ratios[i] > 1) lay.comp_wgate = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p}), null, null);
+            if (c.ratios[i] > 1) {
+                const cg = try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate", .{p});
+                lay.comp_wgate = if (L.has(try plan.partKey(&cb, cg, null, null, "dense"))) try L.dense(cg, null, null) else try L.linear(cg, null, null);
+            }
         }
         if (c.index_sources.has(i)) {
             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);

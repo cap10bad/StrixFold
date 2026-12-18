@@ -452,13 +452,23 @@ pub const Model = struct {
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
-        // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2, the 1214 pack's indexer wk /
-        // Engram wkv) needs dense.hip's kernels: refused here, not at its first round (a CUDA build has none)
-        for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0) or
-            (lay.idx_wk != null and lay.idx_wk.?.dense != 0) or (lay.engram_wkv != null and lay.engram_wkv.?.dense != 0)) and m.dk == null)
-        {
-            std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
-            return error.MissingKernel;
+        // a checkpoint with dense projections (wo_b, shared w2, or mixed-pack compressor/indexer/engram) needs
+        // dense.hip's kernels: refused here, not at its first round (a CUDA build has none)
+        for (m.w.layers) |lay| {
+            if (lay.hasDense() and m.dk == null) {
+                std.log.err("layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+                return error.MissingKernel;
+            }
+        }
+        if (m.w.dspark) |ds| for (ds.blocks) |lay| {
+            if (lay.hasDense()) {
+                if (m.dk == null) {
+                    std.log.err("dspark layer {d} has a dense projection and the kit has no dense.gemv / dense.swiglu", .{lay.idx});
+                    return error.MissingKernel;
+                }
+                std.log.err("dspark layer {d} has a dense projection; dense projections in the DSpark draft layer are not yet ported in draft.zig", .{lay.idx});
+                return error.NotPortedYet;
+            }
         };
         // an edited projection (TF_DS_EDIT) needs dense.hip's edit too (a kit built before it has none)
         var n_edits: usize = 0;

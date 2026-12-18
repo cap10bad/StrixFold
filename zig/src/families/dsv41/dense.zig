@@ -1,8 +1,8 @@
-//! Dense bf16 projections (weights.Linear.dense: a fine-tuned pack's attn.wo_b and shared expert's w2 in
-//! layers 10-36, bf16 [N, K] by the rank's input rows): a decode / verify window's rows through dense.hip's GEMV (each
-//! row's arithmetic independent of the window: the EXL3 decode paths' row invariance), a prompt chunk's through
-//! hipBLAS GemmEx (bf16 in, fp32 compute and out), and the shared expert's activation (dense.hip's swiglu, the
-//! reference Expert.forward's clamps and silu in fp32, then bf16).
+//! Dense bf16 projections (weights.Linear.dense: a pack's attn.wo_b, shared expert's w2, compressor wkv/wgate, indexer
+//! wk and Engram wkv, stored dense as BF16 or F16 [N, K] and held as bf16 by the rank's input rows): a decode or
+//! verify window's rows through dense.hip's GEMV (each row's arithmetic independent of the window, the EXL3 paths'
+//! row invariance), a prompt chunk's through hipBLAS GemmEx (bf16 in, fp32 compute and out), and the shared expert's
+//! activation (dense.hip's swiglu, the reference Expert.forward's clamps and silu in fp32, then bf16).
 const std = @import("std");
 const gpu = @import("gpu");
 const weights = @import("weights.zig");

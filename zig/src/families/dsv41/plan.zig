@@ -92,13 +92,14 @@ pub const Split = struct {
 
 pub const ExpertParts = struct { half: [2]usize, gu: [2]usize, dcols: ?[2]usize };
 
-/// The blocks whose attn.wo_b and ffn.shared_experts.w2 the checkpoint stores dense (a `.weight` tensor, bf16 [N, K],
-/// in place of the EXL3 parts: a dense pack's layers 10-36), and whose attn.indexer.wk and engram.wkv it does (the
-/// 1214 pack's, kept at 16 bits): bit i for block i (a DSpark stage j is block layers + j). checkpoint.denseOf reads
-/// it off the shards; the 1017 EXL3 pack has none.
+/// The blocks whose attn.wo_b, ffn.shared_experts.w2, attn.compressor.{wkv,wgate}, attn.indexer.wk and
+/// engram.wkv the checkpoint stores dense (a `.weight` tensor, bf16 [N, K], in place of the EXL3 parts): bit i for
+/// block i (a DSpark stage j is block layers + j). checkpoint.denseOf reads it off the shards; the 1017 EXL3 pack has none.
 pub const Dense = struct {
     wo_b: u64 = 0,
     shared_w2: u64 = 0,
+    comp_wkv: u64 = 0,
+    comp_wgate: u64 = 0,
     idx_wk: u64 = 0,
     engram_wkv: u64 = 0,
 
@@ -190,9 +191,15 @@ fn block(b: *Builder, c: Config, s: Split, p: []const u8, i: usize, experts: usi
         try b.dense(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora));
     } else try b.exl3(try b.fmt("{s}.attn.wo_b", .{p}), s.woBCols(c), s.range(gl * c.o_lora), null, d);
     if (c.kv_sources.has(i)) {
-        try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
+        if (Dense.has(dn.comp_wkv, i)) {
+            try b.dense(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null);
+        } else try b.exl3(try b.fmt("{s}.attn.compressor.wkv", .{p}), null, null, d, null);
         try b.plain(try b.fmt("{s}.attn.compressor.norm.weight", .{p}), null);
-        if (c.ratios[i] > 1) try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+        if (c.ratios[i] > 1) {
+            if (Dense.has(dn.comp_wgate, i)) {
+                try b.dense(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null);
+            } else try b.exl3(try b.fmt("{s}.attn.compressor.wgate", .{p}), null, null, d, null);
+        }
     }
     if (c.index_sources.has(i)) {
         try b.exl3(try b.fmt("{s}.attn.indexer.wq_b", .{p}), null, null, c.q_lora, null);
@@ -395,4 +402,28 @@ test "1214 dense: the indexer's wk whole and Engram wkv by the rank's input rows
         other_ekv = other_ekv or std.mem.eql(u8, x.key, "layers.1.engram.wkv|None|(3072, 6144)|tr");
     }
     try std.testing.expect(other_wk and other_ekv);
+}
+
+test "dense compressor wkv and wgate replace their EXL3 parts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: @import("config.zig").Why = .{};
+    const c = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
+    const plain = try wants(a, c, .{ .rank = 1, .world = 2 }, true, .{});
+    const dn: Dense = .{ .comp_wkv = (1 << 2) | (1 << 20), .comp_wgate = 1 << 2 };
+    const w = try wants(a, c, .{ .rank = 1, .world = 2 }, true, dn);
+    try std.testing.expectEqual(plain.len - 3 * 2, w.len);
+    var wkv2 = false;
+    var wgate2 = false;
+    var wkv20 = false;
+    for (w) |x| {
+        if (std.mem.eql(u8, x.key, "layers.2.attn.compressor.wkv|None|None|dense")) wkv2 = x.dtype.? == .bf16;
+        if (std.mem.eql(u8, x.key, "layers.2.attn.compressor.wgate|None|None|dense")) wgate2 = x.dtype.? == .bf16;
+        if (std.mem.eql(u8, x.key, "layers.20.attn.compressor.wkv|None|None|dense")) wkv20 = x.dtype.? == .bf16;
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.2.attn.compressor.wkv|None|None|tr"));
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.2.attn.compressor.wgate|None|None|tr"));
+        try std.testing.expect(!std.mem.startsWith(u8, x.key, "layers.20.attn.compressor.wkv|None|None|tr"));
+    }
+    try std.testing.expect(wkv2 and wgate2 and wkv20);
 }

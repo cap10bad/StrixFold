@@ -543,15 +543,11 @@ pub const Chunk = struct {
         ch.gxh = try a.take(128 * max_gk * 2);
         ch.gz = try a.take(@max(max_gz, 1) * 4);
         {
-            // a dense indexer wk (the 1214 pack) rounds its fp32 rows to bf16 through dense_y (none: nothing taken)
+            // dense bf16-output projections (e.g. compressor.wkv, indexer.wk) round fp32 rows through dense_y
             var dense_n: usize = 0;
-            for (e.w.layers) |lay| {
-                const l = lay.idx_wk orelse continue;
-                if (l.dense != 0) dense_n = @max(dense_n, l.n);
-            }
+            for (e.w.layers) |lay| dense_n = @max(dense_n, denseBf16Max(lay));
             if (e.w.dspark) |ds| for (ds.blocks) |lay| {
-                const l = lay.idx_wk orelse continue;
-                if (l.dense != 0) dense_n = @max(dense_n, l.n);
+                dense_n = @max(dense_n, denseBf16Max(lay));
             };
             if (dense_n != 0) {
                 ch.dense_y_bytes = @max(cap, 128) * dense_n * 4;
@@ -1625,10 +1621,11 @@ pub fn engramPeerLoad(e: *Engine, a: *Arena) !void {
         const li: usize = li16;
         const ew = e.w.layers[li].engram_wkv orelse continue;
         const mine = colHalf(ew, 1 - r); // the peer's columns, as the peer projects this rank's rows with them
-        const st = exl3_linear.strides(ew);
-        const wb = std.mem.alignForward(usize, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4, 256);
-        const vb = std.mem.alignForward(usize, @as(usize, mine.n) * 2, 256);
-        const ub = std.mem.alignForward(usize, @as(usize, ew.k) * 2, 256);
+        const is_dense = ew.dense != 0;
+        const st = if (is_dense) [2]i64{ 0, 0 } else exl3_linear.strides(ew);
+        const wb = if (is_dense) 0 else std.mem.alignForward(usize, (mine.n / 128) * @as(usize, @intCast(st[1])) * 4, 256);
+        const vb = if (is_dense) 0 else std.mem.alignForward(usize, @as(usize, mine.n) * 2, 256);
+        const ub = if (is_dense) 0 else std.mem.alignForward(usize, @as(usize, ew.k) * 2, 256);
         // the headers first: k, n, k2, plan_n, dense, the block's bytes
         const Hdr = extern struct { k: u32, n: u32, k2: u32, plan_n: u32, dense: u32, bytes: u32, pad: [58]u32 = @splat(0) };
         const hb = @sizeOf(Hdr);
@@ -1803,6 +1800,60 @@ pub fn endLayer(ch: *Chunk) void {
 
 test "hd ** -0.5 as the served build passes it" {
     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+}
+
+/// Largest N of a layer's dense linears staged fp32 in dense_y and rounded to bf16 (prompt GEMM and grouped paths).
+fn denseBf16Max(lay: weights.Layer) usize {
+    var max: usize = 0;
+    for ([_]?weights.Linear{ lay.wq_a, lay.wkv, lay.wq_b, lay.comp_wkv, lay.idx_wq_b, lay.idx_wk }) |ol| {
+        const l = ol orelse continue;
+        if (l.dense != 0) max = @max(max, l.n);
+    }
+    for (lay.wo_a[0..lay.groups]) |l| {
+        if (l.dense != 0) max = @max(max, l.n);
+    }
+    return max;
+}
+
+test "colHalf splits a dense linear's [N, K] bf16 rows across halves" {
+    const ew: weights.Linear = .{ .words = 0, .suh = 0, .svh = 0, .k = 3072, .n = 25600, .k2 = 0, .dense = 0x100000 };
+    const h0 = colHalf(ew, 0);
+    const h1 = colHalf(ew, 1);
+    try std.testing.expectEqual(@as(u32, 12800), h0.n);
+    try std.testing.expectEqual(@as(u32, 12800), h1.n);
+    try std.testing.expectEqual(@as(u64, 0x100000), h0.dense);
+    try std.testing.expectEqual(@as(u64, 0x100000 + @as(u64, 12800) * 3072 * 2), h1.dense);
+}
+
+test "dense_y sizing covers every bf16-staged dense linear" {
+    var lay: weights.Layer = .{ .idx = 0, .ratio = 1, .groups = 0 };
+    const dense_lin = struct {
+        fn make(n: u32) weights.Linear {
+            return .{ .words = 0, .suh = 0, .svh = 0, .k = 128, .n = n, .k2 = 0, .dense = 1 };
+        }
+        fn none() weights.Linear {
+            return .{ .words = 0, .suh = 0, .svh = 0, .k = 128, .n = 0, .k2 = 0 };
+        }
+    };
+    lay.wq_a = dense_lin.make(7);
+    lay.wkv = dense_lin.make(11);
+    lay.wq_b = dense_lin.make(13);
+    lay.comp_wkv = dense_lin.make(17);
+    lay.idx_wq_b = dense_lin.make(19);
+    lay.idx_wk = dense_lin.make(23);
+    // not staged through dense_y (fp32 outputs): they must not size it
+    lay.wo_b = dense_lin.make(997);
+    lay.comp_wgate = dense_lin.make(991);
+    lay.engram_wkv = dense_lin.make(983);
+    lay.shared = .{ .w1 = dense_lin.none(), .w3 = dense_lin.none(), .w2 = dense_lin.make(977) };
+    try std.testing.expectEqual(@as(usize, 23), denseBf16Max(lay));
+    lay.wq_a = dense_lin.none();
+    lay.wkv = dense_lin.none();
+    lay.wq_b = dense_lin.none();
+    lay.comp_wkv = dense_lin.none();
+    lay.idx_wq_b = dense_lin.none();
+    lay.idx_wk = dense_lin.none();
+    try std.testing.expectEqual(@as(usize, 0), denseBf16Max(lay));
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
