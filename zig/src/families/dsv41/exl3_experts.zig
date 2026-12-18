@@ -236,6 +236,13 @@ pub fn pfPlan(ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u
     return plan;
 }
 
+/// Whether `pf` holds every gu and down kernel `plan` needs (exl3_pf.hip instantiates even K2 only; odd K2 falls back).
+pub fn pfHasKernels(pf: *const Pf, plan: PfPlan) bool {
+    for (plan.k2_gu[0..plan.n_gu]) |k2| if (pf.gu[plan.nm][k2] == null) return false;
+    for (plan.k2_d[0..plan.n_d]) |k2| if (pf.down[plan.nm][k2] == null) return false;
+    return true;
+}
+
 /// pfPlan's launches on `s` (blocks of 1,024 threads for count, 256 for the others).
 pub fn promptPf(pf: *const Pf, s: gpu.Stream, plan: PfPlan) !void {
     const i: usize = plan.args.i;
@@ -333,7 +340,11 @@ pub fn prompt(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: Scratch
     const e: usize = ex.count;
     const slots = sc.slots;
     if (r < exact_rows or r > sc.rows) return error.NotAPromptChunk;
-    if (k.pf) |*pf| if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| return promptPf(pf, s, plan);
+    if (k.pf) |*pf| {
+        if (pfPlan(ex, sc, x, x_stride, pick, wts, out, r, limit)) |plan| {
+            if (pfHasKernels(pf, plan)) return promptPf(pf, s, plan);
+        }
+    }
     if (slots > 32 or i % 128 != 0 or d % 128 != 0) return error.UnsupportedShape;
     const cgu = try config(d, i, true);
     const cd = try config(i, d, false);
@@ -613,6 +624,67 @@ test "a TP2 DeepSeek-V4.1 rank's prompt experts on the AMD kit" {
     // a 2D node's halves stay on exl3_experts2d
     ex.width = 640;
     try std.testing.expect(pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10) == null);
+    // odd K2=5 (2.5 bpw, e.g. Mia v3 layers 18-25) has no exl3_pf kernel: pfHasKernels is false, prompt() falls back.
+    ex.width = 1152;
+    var pf: Pf = .{ .count = undefined, .place = undefined, .rot = undefined, .combine = undefined };
+    const dummy_fn: gpu.Function = undefined;
+    for ([_]usize{ 4, 6, 8, 10 }) |k2| {
+        pf.gu[0][k2] = dummy_fn;
+        pf.down[0][k2] = dummy_fn;
+    }
+    try std.testing.expect(pfHasKernels(&pf, plan));
+    ex.k2_masks = .{ 1 << 5 | 1 << 10, 1 << 5 | 1 << 10 };
+    const odd_plan = pfPlan(ex, sc, 0x100, 5120, 0x200, 0x300, 0x400, 2048, 10).?;
+    try std.testing.expectEqualSlices(u32, &.{ 5, 10 }, odd_plan.k2_gu[0..odd_plan.n_gu]);
+    try std.testing.expect(!pfHasKernels(&pf, odd_plan));
+}
+
+test "pfHasKernels: 64 and 128 row rows, down-only and up/gate missing, odd K2" {
+    var pf: Pf = .{ .count = undefined, .place = undefined, .rot = undefined, .combine = undefined };
+    const fn_: gpu.Function = undefined;
+    for ([_]usize{ 0, 1 }) |nm| {
+        pf.gu[nm][4] = fn_;
+        pf.down[nm][4] = fn_;
+        pf.gu[nm][6] = fn_;
+        pf.down[nm][6] = fn_;
+    }
+    var p: PfPlan = .{ .args = undefined, .nm = 0, .grids = undefined };
+    p.k2_gu[0] = 6;
+    p.n_gu = 1;
+    p.k2_d[0] = 6;
+    p.n_d = 1;
+    try std.testing.expect(pfHasKernels(&pf, p));
+    // nm = 1 (128-row jobs) has both its even kernels
+    p.nm = 1;
+    try std.testing.expect(pfHasKernels(&pf, p));
+    // gu missing at nm = 1 even though down is there
+    pf.gu[1][6] = null;
+    try std.testing.expect(!pfHasKernels(&pf, p));
+    pf.gu[1][6] = fn_;
+    try std.testing.expect(pfHasKernels(&pf, p));
+    // down missing at nm = 1
+    pf.down[1][6] = null;
+    try std.testing.expect(!pfHasKernels(&pf, p));
+    pf.down[1][6] = fn_;
+    // down-only missing for odd K2 = 5 at nm = 0
+    p.nm = 0;
+    p.k2_gu[0] = 0;
+    p.n_gu = 0;
+    p.k2_d[0] = 5;
+    p.n_d = 1;
+    try std.testing.expect(!pfHasKernels(&pf, p));
+    // up/gate-only missing for odd K2 = 5 at nm = 0
+    p.k2_gu[0] = 5;
+    p.n_gu = 1;
+    p.n_d = 0;
+    p.k2_d[0] = 0;
+    try std.testing.expect(!pfHasKernels(&pf, p));
+    // present at an odd K2 is accepted when both gu and down have the kernel there
+    pf.gu[0][5] = fn_;
+    pf.down[0][5] = fn_;
+    p.k2_d[0] = 5;
+    p.n_d = 1;
+    try std.testing.expect(pfHasKernels(&pf, p));
 }
 
 test "a TP2 DeepSeek-V4.1 rank's decode scratch and windows" {

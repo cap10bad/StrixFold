@@ -85,6 +85,7 @@ class Lock(unittest.TestCase):
         self.assertNotIn("lock", rep)
 
     def test_every_lock_pins_its_file_manifests(self):
+        from inventory_checkpoint import VALID_K2
         from snapshot_files import load_snapshot
         for path in [HERE / "source_lock.json", *sorted((HERE / "locks").glob("*.json"))]:
             lock = json.loads(path.read_text())
@@ -92,7 +93,7 @@ class Lock(unittest.TestCase):
                 files = load_snapshot(lock, name)["files"]
                 self.assertTrue(any(f["path"].endswith(".safetensors") for f in files), (path.name, name))
             counts = lock["checkpoint"]["expected_k2_counts"]
-            self.assertTrue(set(counts) <= {"4", "6", "8", "10", "12", "16"}, path.name)
+            self.assertTrue(set(counts) <= {str(k) for k in VALID_K2}, path.name)
 
 
 if __name__ == "__main__":

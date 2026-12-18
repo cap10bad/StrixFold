@@ -69,8 +69,8 @@ pub const Shards = struct {
     }
 };
 
-/// The blocks whose wo_b, shared expert's w2, indexer wk and Engram wkv the shards hold dense (`.weight` in place of
-/// `.trellis`; plan.Dense), the target layers' and, with `dspark`, the DSpark stages'.
+/// The blocks whose wo_b, shared expert's w2, compressor wkv/wgate, indexer wk and Engram wkv the shards hold dense
+/// (`.weight` in place of `.trellis`; plan.Dense), the target layers' and, with `dspark`, the DSpark stages'.
 pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
     var dn: plan.Dense = .{};
     const blocks = c.layers + if (dspark and c.dspark_block > 0) c.draft_layers else 0;
@@ -82,6 +82,8 @@ pub fn denseOf(sh: *const Shards, c: Config, dspark: bool) !plan.Dense {
         const bit = @as(u64, 1) << @intCast(i);
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.wo_b.weight", .{p})) != null) dn.wo_b |= bit;
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.ffn.shared_experts.w2.weight", .{p})) != null) dn.shared_w2 |= bit;
+        if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wkv.weight", .{p})) != null) dn.comp_wkv |= bit;
+        if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.compressor.wgate.weight", .{p})) != null) dn.comp_wgate |= bit;
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk.weight", .{p})) != null) dn.idx_wk |= bit;
         if (sh.get(try std.fmt.bufPrint(&nb, "{s}.engram.wkv.weight", .{p})) != null) dn.engram_wkv |= bit;
     }
@@ -476,4 +478,34 @@ test "a pack's f16 dense weight, bf16 f32 tensor and Markov head training names 
     try read(&sh, "mtp.2.markov_head.embed.weight|None", &e);
     try std.testing.expectEqualSlices(u8, body[12..16], &e);
     try std.testing.expectError(error.MissingTensor, describe(&sh, "mtp.2.markov_head.head.weight|None"));
+}
+
+test "denseOf detects dense compressor wkv and wgate alongside idx_wk and engram_wkv" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var why: @import("config.zig").Why = .{};
+    const cfg = try @import("config.zig").parse(a, @import("config.zig").test_config, &why);
+    const json = "{\"layers.2.attn.compressor.wkv.weight\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,8]}," ++
+        "\"layers.2.attn.compressor.wgate.weight\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,8]}," ++
+        "\"layers.2.attn.indexer.wk.weight\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,8]}," ++
+        "\"layers.1.engram.wkv.weight\":{\"dtype\":\"F16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(a);
+    var len: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len, json.len, .little);
+    try file.appendSlice(a, &len);
+    try file.appendSlice(a, json);
+    try file.appendNTimes(a, 0, 8);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file.items });
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir);
+    var sh = try Shards.open(a, io, dir);
+    defer sh.close(io);
+    const dn = try denseOf(&sh, cfg, false);
+    try std.testing.expectEqual(@as(u64, 1 << 2), dn.comp_wkv);
+    try std.testing.expectEqual(@as(u64, 1 << 2), dn.comp_wgate);
+    try std.testing.expectEqual(@as(u64, 1 << 2), dn.idx_wk);
+    try std.testing.expectEqual(@as(u64, 1 << 1), dn.engram_wkv);
 }
